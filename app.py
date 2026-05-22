@@ -96,6 +96,35 @@ def load_audio(path: str):
         tmp.unlink(missing_ok=True)
 
 
+# ── 変換履歴 ─────────────────────────────────────────────────────
+STEMS = ["vocals", "drums", "bass", "other"]
+
+def get_history():
+    htdemucs_dir = OUTPUT_DIR / "htdemucs"
+    if not htdemucs_dir.exists():
+        return []
+    folders = [
+        f for f in sorted(htdemucs_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+        if f.is_dir() and all((f / f"{s}.wav").exists() for s in STEMS)
+    ]
+    return [f.name for f in folders]
+
+def load_history(name):
+    if not name:
+        return None, None, None, None
+    folder = OUTPUT_DIR / "htdemucs" / name
+    def url(p):
+        rel = Path(p).relative_to(BASE_DIR).as_posix()
+        return f"http://127.0.0.1:{STATIC_PORT}/{rel}"
+    out = {s: str(folder / f"{s}.wav") for s in STEMS}
+    with open(URLS_FILE, "w") as f:
+        json.dump({k: url(v) for k, v in out.items()}, f)
+    return out["vocals"], out["drums"], out["bass"], out["other"]
+
+def refresh_history():
+    return gr.Dropdown(choices=get_history())
+
+
 # ── 分離処理 ─────────────────────────────────────────────────────
 def separate(audio_path: str, progress=gr.Progress(track_tqdm=True)):
     if audio_path is None:
@@ -307,6 +336,15 @@ CTRL_HEAD = """<script>
 with gr.Blocks(title="Stem Separator", head=CTRL_HEAD) as demo:
     gr.Markdown("# Stem Separator\n音源を **Vocals / Drums / Bass / Other** に分離します。")
 
+    with gr.Row():
+        history_dd = gr.Dropdown(
+            label="変換履歴",
+            choices=get_history(),
+            interactive=True,
+            scale=3
+        )
+        refresh_btn = gr.Button("↺ 更新", scale=1)
+
     audio_in = gr.Audio(label="音源をドロップ", type="filepath")
     btn = gr.Button("分離する", variant="primary")
 
@@ -388,10 +426,21 @@ with gr.Blocks(title="Stem Separator", head=CTRL_HEAD) as demo:
         with gr.Column(scale=2):
             gr.Markdown("")
 
+    # 分離完了後: トラック出力 → SET_URLS_JS → 履歴更新
     btn.click(
         fn=separate, inputs=audio_in,
         outputs=[out_v, out_d, out_b, out_o]
+    ).then(fn=None, inputs=None, js=SET_URLS_JS
+    ).then(fn=refresh_history, outputs=history_dd)
+
+    # 履歴から選択してロード
+    history_dd.change(
+        fn=load_history, inputs=history_dd,
+        outputs=[out_v, out_d, out_b, out_o]
     ).then(fn=None, inputs=None, js=SET_URLS_JS)
+
+    # 手動更新ボタン
+    refresh_btn.click(fn=refresh_history, outputs=history_dd)
 
     play_btn.click(fn=None, inputs=None, js=PLAY_JS)
     stop_btn.click(fn=None, inputs=None, js=STOP_JS)
@@ -399,4 +448,4 @@ with gr.Blocks(title="Stem Separator", head=CTRL_HEAD) as demo:
     speed_slider.change(fn=None, inputs=None, js="() => {}")
 
 if __name__ == "__main__":
-    demo.launch()
+    demo.launch(allowed_paths=[str(BASE_DIR)])
