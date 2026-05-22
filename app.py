@@ -252,30 +252,41 @@ CTRL_HEAD = """<script>
         return Math.floor(s/60) + ':' + ('0'+Math.floor(s%60)).slice(-2);
     }
 
-    // ミュート状態
-    window._muted = [false, false, false, false];
+    // ミュート・音量状態
+    window._muted   = [false, false, false, false];
+    window._volumes = [1, 1, 1, 1];
 
-    // ミュートボタン
-    window._toggleMute = function(i) {
+    function _applyVolume(i) {
         var as = window._audios;
-        if (!as) return;
-        window._muted[i] = !window._muted[i];
-        as[i].volume = window._muted[i] ? 0 : 1;
+        if (as && as[i]) as[i].volume = window._muted[i] ? 0 : window._volumes[i];
+    }
+
+    // 音量スライダー（0〜100）
+    window._setVolume = function(i, val) {
+        window._volumes[i] = parseFloat(val) / 100;
+        window._muted[i] = false;
         var btn = document.getElementById('mute_' + i);
-        if (btn) btn.style.background = window._muted[i] ? '#e74c3c' : '#555';
-        // ソロ表示を更新
+        if (btn) btn.style.background = '#555';
+        _applyVolume(i);
         _updateSoloBtns();
     };
 
-    // ソロボタン（他をミュート / 解除トグル）
+    // ミュートボタン
+    window._toggleMute = function(i) {
+        window._muted[i] = !window._muted[i];
+        _applyVolume(i);
+        var btn = document.getElementById('mute_' + i);
+        if (btn) btn.style.background = window._muted[i] ? '#e74c3c' : '#555';
+        _updateSoloBtns();
+    };
+
+    // ソロボタン
     window._toggleSolo = function(i) {
-        var as = window._audios;
-        if (!as) return;
         var othersAllMuted = [0,1,2,3].filter(function(j){return j!==i;})
                                       .every(function(j){return window._muted[j];});
         [0,1,2,3].forEach(function(j) {
             window._muted[j] = (j !== i) ? !othersAllMuted : false;
-            if (as[j]) as[j].volume = window._muted[j] ? 0 : 1;
+            _applyVolume(j);
             var mb = document.getElementById('mute_' + j);
             if (mb) mb.style.background = window._muted[j] ? '#e74c3c' : '#555';
         });
@@ -355,44 +366,59 @@ with gr.Blocks(title="Stem Separator", head=CTRL_HEAD) as demo:
         out_b = gr.Audio(label="Bass")
         out_o = gr.Audio(label="Other")
 
-    # ミュート・ソロボタン
+    # ミュート・ソロ・音量
     gr.HTML("""
+<style>
+.track-ctrl { flex:1; display:flex; flex-direction:column; align-items:center; gap:4px; }
+.track-ctrl span { font-size:12px; color:#aaa; }
+.track-ctrl .ms { display:flex; gap:4px; }
+.track-ctrl button { background:#555; color:#fff; border:none; border-radius:4px;
+                     padding:4px 10px; cursor:pointer; font-weight:bold; }
+.track-ctrl input[type=range] {
+    -webkit-appearance: none; width: 90%; height: 4px;
+    border-radius: 2px; background: #555; outline: none; cursor: pointer;
+}
+.track-ctrl input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 12px; height: 12px;
+    border-radius: 50%; background: #e67e22; cursor: pointer;
+}
+</style>
 <div style="display:flex;gap:8px;margin:6px 0;">
-  <div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;">
-    <span style="font-size:12px;color:#aaa;">Vocals</span>
-    <div style="display:flex;gap:4px;">
-      <button id="mute_0" onclick="window._toggleMute&&window._toggleMute(0)"
-        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">M</button>
-      <button id="solo_0" onclick="window._toggleSolo&&window._toggleSolo(0)"
-        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">S</button>
+  <div class="track-ctrl">
+    <span>Vocals</span>
+    <div class="ms">
+      <button id="mute_0" onclick="window._toggleMute&&window._toggleMute(0)">M</button>
+      <button id="solo_0" onclick="window._toggleSolo&&window._toggleSolo(0)">S</button>
     </div>
+    <input type="range" id="vol_0" min="0" max="100" value="100"
+           oninput="window._setVolume&&window._setVolume(0,this.value)">
   </div>
-  <div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;">
-    <span style="font-size:12px;color:#aaa;">Drums</span>
-    <div style="display:flex;gap:4px;">
-      <button id="mute_1" onclick="window._toggleMute&&window._toggleMute(1)"
-        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">M</button>
-      <button id="solo_1" onclick="window._toggleSolo&&window._toggleSolo(1)"
-        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">S</button>
+  <div class="track-ctrl">
+    <span>Drums</span>
+    <div class="ms">
+      <button id="mute_1" onclick="window._toggleMute&&window._toggleMute(1)">M</button>
+      <button id="solo_1" onclick="window._toggleSolo&&window._toggleSolo(1)">S</button>
     </div>
+    <input type="range" id="vol_1" min="0" max="100" value="100"
+           oninput="window._setVolume&&window._setVolume(1,this.value)">
   </div>
-  <div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;">
-    <span style="font-size:12px;color:#aaa;">Bass</span>
-    <div style="display:flex;gap:4px;">
-      <button id="mute_2" onclick="window._toggleMute&&window._toggleMute(2)"
-        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">M</button>
-      <button id="solo_2" onclick="window._toggleSolo&&window._toggleSolo(2)"
-        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">S</button>
+  <div class="track-ctrl">
+    <span>Bass</span>
+    <div class="ms">
+      <button id="mute_2" onclick="window._toggleMute&&window._toggleMute(2)">M</button>
+      <button id="solo_2" onclick="window._toggleSolo&&window._toggleSolo(2)">S</button>
     </div>
+    <input type="range" id="vol_2" min="0" max="100" value="100"
+           oninput="window._setVolume&&window._setVolume(2,this.value)">
   </div>
-  <div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;">
-    <span style="font-size:12px;color:#aaa;">Other</span>
-    <div style="display:flex;gap:4px;">
-      <button id="mute_3" onclick="window._toggleMute&&window._toggleMute(3)"
-        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">M</button>
-      <button id="solo_3" onclick="window._toggleSolo&&window._toggleSolo(3)"
-        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">S</button>
+  <div class="track-ctrl">
+    <span>Other</span>
+    <div class="ms">
+      <button id="mute_3" onclick="window._toggleMute&&window._toggleMute(3)">M</button>
+      <button id="solo_3" onclick="window._toggleSolo&&window._toggleSolo(3)">S</button>
     </div>
+    <input type="range" id="vol_3" min="0" max="100" value="100"
+           oninput="window._setVolume&&window._setVolume(3,this.value)">
   </div>
 </div>
 """)
