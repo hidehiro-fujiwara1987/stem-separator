@@ -9,6 +9,7 @@ import threading
 import os
 import mimetypes
 from http.server import BaseHTTPRequestHandler
+from urllib.parse import unquote
 import soundfile as sf
 import torch
 
@@ -37,7 +38,7 @@ print(f"[server] static file server port: {STATIC_PORT}")
 # ── Range 対応静的ファイルサーバー ────────────────────────────────
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        rel  = self.path.split("?")[0].lstrip("/")
+        rel  = unquote(self.path.split("?")[0].lstrip("/"))
         path = os.path.normpath(os.path.join(str(BASE_DIR), rel))
         if not os.path.isfile(path):
             self.send_error(404); return
@@ -140,14 +141,31 @@ def separate(audio_path: str, progress=gr.Progress(track_tqdm=True)):
 
 
 # ── JavaScript ────────────────────────────────────────────────────
-# 分離完了後: URL保存 + ビープ（非同期OK。再生ボタン押下より前に完了する）
+# 分離完了後: 自前の<audio>要素を4つ生成して window._audios に格納 + ビープ
 SET_URLS_JS = f"""
 () => {{
     fetch('http://127.0.0.1:{STATIC_PORT}/track_urls.json?' + Date.now())
     .then(function(r){{ return r.json(); }})
     .then(function(d){{
-        window._track_urls = [d.vocals, d.drums, d.bass, d.other];
+        // 既存の自前audioを破棄
+        (window._audios || []).forEach(function(a){{ a.pause(); a.src=''; }});
+        // 4トラック分の<audio>要素を生成
+        window._audios = ['vocals','drums','bass','other'].map(function(name){{
+            var a = document.createElement('audio');
+            a.src = d[name];
+            a.preload = 'auto';
+            document.body.appendChild(a);
+            return a;
+        }});
+        // 終了時にシークバーをリセット
+        window._audios[0].addEventListener('ended', function(){{
+            window._audiosPlaying = false;
+            var seekEl = document.getElementById('master_seek');
+            if (seekEl) seekEl.value = 0;
+        }});
+        window._audiosPlaying = false;
     }});
+    // ビープ音
     var ctx = new AudioContext();
     [0,.18,.36].forEach(function(t){{
         var o=ctx.createOscillator(), g=ctx.createGain();
@@ -160,44 +178,133 @@ SET_URLS_JS = f"""
 }}
 """
 
+# 再生/一時停止トグル（window._audiosを直接制御）
 PLAY_JS = """
 () => {
-    // Gradio 5+ はシャドウDOMなし → document を直接使う
-    var app = document.querySelector('gradio-app');
-    var root = (app && app.shadowRoot) ? app.shadowRoot : document;
-
-    var btns = Array.from(root.querySelectorAll('button'));
-    // aria-label="Play" のボタン（再生待機中）を探す
-    var playBtns = btns.filter(function(b) {
-        var label = b.getAttribute('aria-label') || '';
-        return label === '再生' || label.toLowerCase() === 'play';
-    });
-
-    // 入力音源プレーヤーを除いた最後の4つ（出力トラック）
-    var targets = playBtns.length > 4 ? playBtns.slice(-4) : playBtns;
-    targets.forEach(function(b) { b.click(); });
-
-    if (targets.length === 0) {
-        // デバッグ: 全ボタンの aria-label を確認
-        var labels = btns.map(function(b){ return b.getAttribute('aria-label'); }).join(', ');
-        alert('再生ボタンが見つかりません。ボタンのaria-label: ' + labels);
+    var as = window._audios;
+    if (!as || !as.length) { alert('先に音源を分離してください'); return; }
+    if (window._audiosPlaying) {
+        as.forEach(function(a) { a.pause(); });
+        window._audiosPlaying = false;
+    } else {
+        var t = as[0].currentTime;
+        var errors = [];
+        as.forEach(function(a, i) {
+            a.currentTime = t;
+            var p = a.play();
+            if (p) p.catch(function(e) { errors.push(i + ': ' + e.message + ' src=' + a.src.slice(-40)); });
+        });
+        setTimeout(function() {
+            if (errors.length) alert('再生エラー:\\n' + errors.join('\\n'));
+        }, 500);
+        window._audiosPlaying = true;
     }
 }
 """
 
+# 停止して先頭に戻る
 STOP_JS = """
 () => {
-    var app = document.querySelector('gradio-app');
-    var root = (app && app.shadowRoot) ? app.shadowRoot : document;
-    Array.from(root.querySelectorAll('button')).filter(function(b) {
-        var label = b.getAttribute('aria-label') || '';
-        return label === '一時停止' || label.toLowerCase() === 'pause';
-    }).forEach(function(b) { b.click(); });
+    var as = window._audios;
+    if (!as) return;
+    as.forEach(function(a) { a.pause(); a.currentTime = 0; });
+    window._audiosPlaying = false;
+    var seekEl = document.getElementById('master_seek');
+    var curEl  = document.getElementById('master_cur');
+    if (seekEl) seekEl.value = 0;
+    if (curEl)  curEl.textContent = '0:00';
 }
 """
 
+CTRL_HEAD = """<script>
+(function() {
+    function fmt(s) {
+        if (!isFinite(s)) return '--:--';
+        return Math.floor(s/60) + ':' + ('0'+Math.floor(s%60)).slice(-2);
+    }
+
+    // ミュート状態
+    window._muted = [false, false, false, false];
+
+    // ミュートボタン
+    window._toggleMute = function(i) {
+        var as = window._audios;
+        if (!as) return;
+        window._muted[i] = !window._muted[i];
+        as[i].volume = window._muted[i] ? 0 : 1;
+        var btn = document.getElementById('mute_' + i);
+        if (btn) btn.style.background = window._muted[i] ? '#e74c3c' : '#555';
+        // ソロ表示を更新
+        _updateSoloBtns();
+    };
+
+    // ソロボタン（他をミュート / 解除トグル）
+    window._toggleSolo = function(i) {
+        var as = window._audios;
+        if (!as) return;
+        var othersAllMuted = [0,1,2,3].filter(function(j){return j!==i;})
+                                      .every(function(j){return window._muted[j];});
+        [0,1,2,3].forEach(function(j) {
+            window._muted[j] = (j !== i) ? !othersAllMuted : false;
+            if (as[j]) as[j].volume = window._muted[j] ? 0 : 1;
+            var mb = document.getElementById('mute_' + j);
+            if (mb) mb.style.background = window._muted[j] ? '#e74c3c' : '#555';
+        });
+        _updateSoloBtns();
+    };
+
+    function _updateSoloBtns() {
+        [0,1,2,3].forEach(function(i) {
+            var isSolo = !window._muted[i] &&
+                [0,1,2,3].filter(function(j){return j!==i;}).every(function(j){return window._muted[j];});
+            var sb = document.getElementById('solo_' + i);
+            if (sb) sb.style.background = isSolo ? '#f39c12' : '#555';
+        });
+    }
+
+    // シークバー操作
+    window._masterSeek = function(val) {
+        var as = window._audios;
+        if (!as || !as[0] || !as[0].duration) return;
+        var t = (val / 1000) * as[0].duration;
+        as.forEach(function(a) { a.currentTime = t; });
+    };
+
+    // 再生位置・時刻表示を100msごとに更新
+    setInterval(function() {
+        var as = window._audios;
+        if (!as || !as[0]) return;
+        var a0 = as[0];
+        var seekEl = document.getElementById('master_seek');
+        var curEl  = document.getElementById('master_cur');
+        var durEl  = document.getElementById('master_dur');
+        if (durEl)  durEl.textContent = fmt(a0.duration);
+        if (curEl)  curEl.textContent = fmt(a0.currentTime);
+        if (seekEl && !seekEl._dragging && a0.duration) {
+            seekEl.value = (a0.currentTime / a0.duration) * 1000;
+        }
+    }, 100);
+
+    // 再生速度スライダー
+    function attachSpeed() {
+        var el = document.querySelector('#speed_ctrl input[type="range"]');
+        if (!el) { setTimeout(attachSpeed, 400); return; }
+        if (el._attached) return;
+        el._attached = true;
+        function apply() {
+            var spd = parseFloat(el.value);
+            (window._audios || []).forEach(function(a) { a.playbackRate = spd; });
+        }
+        el.addEventListener('input',  apply);
+        el.addEventListener('change', apply);
+    }
+    attachSpeed();
+    new MutationObserver(attachSpeed).observe(document.body, { childList: true, subtree: true });
+})();
+</script>"""
+
 # ── Gradio UI ─────────────────────────────────────────────────────
-with gr.Blocks(title="Stem Separator") as demo:
+with gr.Blocks(title="Stem Separator", head=CTRL_HEAD) as demo:
     gr.Markdown("# Stem Separator\n音源を **Vocals / Drums / Bass / Other** に分離します。")
 
     audio_in = gr.Audio(label="音源をドロップ", type="filepath")
@@ -210,9 +317,76 @@ with gr.Blocks(title="Stem Separator") as demo:
         out_b = gr.Audio(label="Bass")
         out_o = gr.Audio(label="Other")
 
+    # ミュート・ソロボタン
+    gr.HTML("""
+<div style="display:flex;gap:8px;margin:6px 0;">
+  <div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;">
+    <span style="font-size:12px;color:#aaa;">Vocals</span>
+    <div style="display:flex;gap:4px;">
+      <button id="mute_0" onclick="window._toggleMute&&window._toggleMute(0)"
+        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">M</button>
+      <button id="solo_0" onclick="window._toggleSolo&&window._toggleSolo(0)"
+        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">S</button>
+    </div>
+  </div>
+  <div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;">
+    <span style="font-size:12px;color:#aaa;">Drums</span>
+    <div style="display:flex;gap:4px;">
+      <button id="mute_1" onclick="window._toggleMute&&window._toggleMute(1)"
+        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">M</button>
+      <button id="solo_1" onclick="window._toggleSolo&&window._toggleSolo(1)"
+        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">S</button>
+    </div>
+  </div>
+  <div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;">
+    <span style="font-size:12px;color:#aaa;">Bass</span>
+    <div style="display:flex;gap:4px;">
+      <button id="mute_2" onclick="window._toggleMute&&window._toggleMute(2)"
+        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">M</button>
+      <button id="solo_2" onclick="window._toggleSolo&&window._toggleSolo(2)"
+        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">S</button>
+    </div>
+  </div>
+  <div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;">
+    <span style="font-size:12px;color:#aaa;">Other</span>
+    <div style="display:flex;gap:4px;">
+      <button id="mute_3" onclick="window._toggleMute&&window._toggleMute(3)"
+        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">M</button>
+      <button id="solo_3" onclick="window._toggleSolo&&window._toggleSolo(3)"
+        style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-weight:bold;">S</button>
+    </div>
+  </div>
+</div>
+""")
+
+    # マスターシークバー
+    gr.HTML("""
+<div style="padding:4px 0 2px;">
+  <input type="range" id="master_seek" min="0" max="1000" value="0"
+         style="width:100%;cursor:pointer;accent-color:#e67e22;"
+         onmousedown="this._dragging=true"
+         onmouseup="this._dragging=false; window._masterSeek && window._masterSeek(this.value)"
+         oninput="window._masterSeek && window._masterSeek(this.value)">
+  <div style="display:flex;justify-content:space-between;font-size:11px;color:#888;margin-top:2px;">
+    <span id="master_cur">0:00</span><span id="master_dur">--:--</span>
+  </div>
+</div>
+""")
+
     with gr.Row():
-        play_btn = gr.Button("▶ 全トラック再生", variant="primary")
-        stop_btn = gr.Button("■ 停止")
+        play_btn = gr.Button("▶ 全トラック再生 / 一時停止", variant="primary")
+        stop_btn = gr.Button("■ 停止（先頭へ）")
+
+    with gr.Row():
+        with gr.Column(scale=1):
+            speed_slider = gr.Slider(
+                minimum=0.5, maximum=2.0, step=0.1, value=1.0,
+                label="再生速度",
+                elem_id="speed_ctrl",
+                interactive=True
+            )
+        with gr.Column(scale=2):
+            gr.Markdown("")
 
     btn.click(
         fn=separate, inputs=audio_in,
@@ -221,6 +395,8 @@ with gr.Blocks(title="Stem Separator") as demo:
 
     play_btn.click(fn=None, inputs=None, js=PLAY_JS)
     stop_btn.click(fn=None, inputs=None, js=STOP_JS)
+
+    speed_slider.change(fn=None, inputs=None, js="() => {}")
 
 if __name__ == "__main__":
     demo.launch()
