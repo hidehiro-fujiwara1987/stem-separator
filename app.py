@@ -193,6 +193,8 @@ SET_URLS_JS = f"""
             if (seekEl) seekEl.value = 0;
         }});
         window._audiosPlaying = false;
+        // 波形を描画
+        if (window._drawWaveforms) window._drawWaveforms([d.vocals, d.drums, d.bass, d.other]);
     }});
     // ビープ音
     var ctx = new AudioContext();
@@ -323,7 +325,89 @@ CTRL_HEAD = """<script>
         if (seekEl && !seekEl._dragging && a0.duration) {
             seekEl.value = (a0.currentTime / a0.duration) * 1000;
         }
-    }, 100);
+        // 波形カーソル更新
+        if (a0.duration) _updateWfCursors(a0.currentTime / a0.duration);
+    }, 50);
+
+    // ── 波形描画 ──────────────────────────────────────────
+    var WF_COLORS = ['#4CAF50','#2196F3','#FF9800','#9C27B0'];
+    var _wfImages = [null, null, null, null]; // 静的波形のImageData
+
+    function _drawWf(canvas, audioBuffer, color) {
+        canvas.width  = canvas.offsetWidth  || 800;
+        canvas.height = canvas.offsetHeight || 60;
+        var w = canvas.width, h = canvas.height;
+        var ctx = canvas.getContext('2d');
+        var data = audioBuffer.getChannelData(0);
+        var step = Math.ceil(data.length / w);
+        ctx.fillStyle = '#1e1e2e';
+        ctx.fillRect(0, 0, w, h);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (var x = 0; x < w; x++) {
+            var mn = 1, mx = -1;
+            for (var j = 0; j < step; j++) {
+                var v = data[x * step + j] || 0;
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            ctx.moveTo(x + 0.5, (1 + mn) / 2 * h);
+            ctx.lineTo(x + 0.5, (1 + mx) / 2 * h);
+        }
+        ctx.stroke();
+        return ctx.getImageData(0, 0, w, h);
+    }
+
+    function _updateWfCursors(ratio) {
+        [0,1,2,3].forEach(function(i) {
+            var img = _wfImages[i];
+            if (!img) return;
+            var canvas = document.getElementById('wf_' + i);
+            if (!canvas) return;
+            var ctx = canvas.getContext('2d');
+            ctx.putImageData(img, 0, 0);
+            var x = Math.round(ratio * canvas.width);
+            ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(x, 0);
+            ctx.lineTo(x, canvas.height);
+            ctx.stroke();
+        });
+    }
+
+    window._drawWaveforms = function(urls) {
+        var actx = new (window.AudioContext || window.webkitAudioContext)();
+        var container = document.getElementById('wf-container');
+        if (container) container.style.display = 'block';
+        _wfImages = [null, null, null, null];
+        urls.forEach(function(url, i) {
+            fetch(url)
+            .then(function(r) { return r.arrayBuffer(); })
+            .then(function(buf) { return actx.decodeAudioData(buf); })
+            .then(function(audioBuffer) {
+                var canvas = document.getElementById('wf_' + i);
+                if (!canvas) return;
+                _wfImages[i] = _drawWf(canvas, audioBuffer, WF_COLORS[i]);
+                // クリックでシーク
+                if (!canvas._seekAttached) {
+                    canvas._seekAttached = true;
+                    canvas.addEventListener('click', function(e) {
+                        var r = canvas.getBoundingClientRect();
+                        var ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+                        var as = window._audios;
+                        if (!as || !as[0] || !as[0].duration) return;
+                        var t = ratio * as[0].duration;
+                        as.forEach(function(a) { a.currentTime = t; });
+                        var seekEl = document.getElementById('master_seek');
+                        if (seekEl) seekEl.value = ratio * 1000;
+                    });
+                }
+            })
+            .catch(function(e) { console.warn('waveform decode error:', e); });
+        });
+    };
 
     // 再生速度スライダー
     function attachSpeed() {
@@ -365,6 +449,28 @@ with gr.Blocks(title="Stem Separator", head=CTRL_HEAD) as demo:
     with gr.Row():
         out_b = gr.Audio(label="Bass")
         out_o = gr.Audio(label="Other")
+
+    # 波形表示（分離後に表示）
+    gr.HTML("""
+<div id="wf-container" style="display:none;margin:8px 0;">
+  <div style="display:flex;align-items:center;gap:6px;margin:3px 0;">
+    <span style="font-size:11px;color:#4CAF50;width:36px;flex-shrink:0;">VOC</span>
+    <canvas id="wf_0" style="flex:1;height:55px;border-radius:4px;cursor:pointer;display:block;"></canvas>
+  </div>
+  <div style="display:flex;align-items:center;gap:6px;margin:3px 0;">
+    <span style="font-size:11px;color:#2196F3;width:36px;flex-shrink:0;">DRM</span>
+    <canvas id="wf_1" style="flex:1;height:55px;border-radius:4px;cursor:pointer;display:block;"></canvas>
+  </div>
+  <div style="display:flex;align-items:center;gap:6px;margin:3px 0;">
+    <span style="font-size:11px;color:#FF9800;width:36px;flex-shrink:0;">BSS</span>
+    <canvas id="wf_2" style="flex:1;height:55px;border-radius:4px;cursor:pointer;display:block;"></canvas>
+  </div>
+  <div style="display:flex;align-items:center;gap:6px;margin:3px 0;">
+    <span style="font-size:11px;color:#9C27B0;width:36px;flex-shrink:0;">OTH</span>
+    <canvas id="wf_3" style="flex:1;height:55px;border-radius:4px;cursor:pointer;display:block;"></canvas>
+  </div>
+</div>
+""")
 
     # ミュート・ソロ・音量
     gr.HTML("""
