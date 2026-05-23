@@ -200,7 +200,7 @@ def open_folder(name):
 
 
 # ── 分離処理 ─────────────────────────────────────────────────────
-def separate(audio_path: str, model_choice: str, progress=gr.Progress(track_tqdm=True)):
+def separate(audio_path: str, model_choice: str, shifts: int, progress=gr.Progress(track_tqdm=True)):
     if audio_path is None:
         return None, None, None, None, None, None, ""
 
@@ -209,6 +209,7 @@ def separate(audio_path: str, model_choice: str, progress=gr.Progress(track_tqdm
     from demucs.audio import convert_audio
 
     model_name = "htdemucs_6s" if "6" in model_choice else "htdemucs"
+    shifts = int(shifts)
 
     OUTPUT_DIR.mkdir(exist_ok=True)
     progress(0.05, desc="読み込み中...")
@@ -219,9 +220,10 @@ def separate(audio_path: str, model_choice: str, progress=gr.Progress(track_tqdm
     wav, sr = load_audio(audio_path)
     wav = convert_audio(wav, sr, model.samplerate, model.audio_channels).unsqueeze(0)
 
-    progress(0.15, desc=f"分離中（{model_name}、数分かかります）...")
+    desc = f"分離中（{model_name}, shifts={shifts}）..."
+    progress(0.15, desc=desc)
     with torch.no_grad():
-        sources = apply_model(model, wav, progress=True)[0]
+        sources = apply_model(model, wav, progress=True, shifts=shifts)[0]
 
     progress(0.95, desc="保存中...")
     sources = sources.cpu()
@@ -561,12 +563,20 @@ with gr.Blocks(title="Stem Separator") as demo:
         refresh_btn  = gr.Button("↺ 更新", scale=1)
         open_dir_btn = gr.Button("📂 フォルダを開く", scale=1)
 
-    model_radio = gr.Radio(
-        choices=["4ステム (htdemucs)", "6ステム (htdemucs_6s)"],
-        value="4ステム (htdemucs)",
-        label="モデル選択",
-        interactive=True
-    )
+    with gr.Row():
+        model_radio = gr.Radio(
+            choices=["4ステム (htdemucs)", "6ステム (htdemucs_6s)"],
+            value="4ステム (htdemucs)",
+            label="モデル選択",
+            interactive=True,
+            scale=3
+        )
+        shifts_slider = gr.Slider(
+            minimum=0, maximum=10, step=1, value=0,
+            label="Shifts（0=標準 / 2=高品質 / 10=最高品質・低速）",
+            interactive=True,
+            scale=2
+        )
 
     with gr.Row():
         yt_url = gr.Textbox(
@@ -732,7 +742,7 @@ with gr.Blocks(title="Stem Separator") as demo:
 
     # 分離完了後: トラック出力 → SET_URLS_JS → 履歴更新
     btn.click(
-        fn=separate, inputs=[audio_in, model_radio],
+        fn=separate, inputs=[audio_in, model_radio, shifts_slider],
         outputs=[out_v, out_d, out_b, out_o, out_g, out_p, analysis_out]
     ).then(
         fn=lambda g, p: (gr.Audio(visible=g is not None), gr.Audio(visible=p is not None)),
