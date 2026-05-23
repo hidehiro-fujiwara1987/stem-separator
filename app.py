@@ -132,7 +132,8 @@ def analyze_audio(path: str) -> str:
 
 
 # ── 変換履歴 ─────────────────────────────────────────────────────
-STEMS = ["vocals", "drums", "bass", "other"]
+STEMS_4 = ["vocals", "drums", "bass", "other"]
+STEMS_6 = ["vocals", "drums", "bass", "other", "guitar", "piano"]
 
 def get_history():
     htdemucs_dir = OUTPUT_DIR / "htdemucs"
@@ -140,22 +141,27 @@ def get_history():
         return []
     folders = [
         f for f in sorted(htdemucs_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
-        if f.is_dir() and all((f / f"{s}.wav").exists() for s in STEMS)
+        if f.is_dir() and all((f / f"{s}.wav").exists() for s in STEMS_4)
     ]
     return [f.name for f in folders]
 
 def load_history(name):
     if not name:
-        return None, None, None, None, ""
+        return None, None, None, None, None, None, ""
     folder = OUTPUT_DIR / "htdemucs" / name
     def url(p):
         rel = Path(p).relative_to(BASE_DIR).as_posix()
         return f"http://127.0.0.1:{STATIC_PORT}/{rel}"
-    out = {s: str(folder / f"{s}.wav") for s in STEMS}
+    is_6s = all((folder / f"{s}.wav").exists() for s in STEMS_6)
+    stems = STEMS_6 if is_6s else STEMS_4
+    out = {s: str(folder / f"{s}.wav") for s in stems if (folder / f"{s}.wav").exists()}
     with open(URLS_FILE, "w") as f:
         json.dump({k: url(v) for k, v in out.items()}, f)
     analysis = analyze_audio(out["vocals"])
-    return out["vocals"], out["drums"], out["bass"], out["other"], analysis
+    return (
+        out.get("vocals"), out.get("drums"), out.get("bass"), out.get("other"),
+        out.get("guitar"), out.get("piano"), analysis
+    )
 
 def refresh_history():
     return gr.Dropdown(choices=get_history())
@@ -170,24 +176,26 @@ def open_folder(name):
 
 
 # ── 分離処理 ─────────────────────────────────────────────────────
-def separate(audio_path: str, progress=gr.Progress(track_tqdm=True)):
+def separate(audio_path: str, model_choice: str, progress=gr.Progress(track_tqdm=True)):
     if audio_path is None:
-        return None, None, None, None, ""
+        return None, None, None, None, None, None, ""
 
     from demucs.pretrained import get_model
     from demucs.apply import apply_model
     from demucs.audio import convert_audio
 
+    model_name = "htdemucs_6s" if "6" in model_choice else "htdemucs"
+
     OUTPUT_DIR.mkdir(exist_ok=True)
     progress(0.05, desc="読み込み中...")
-    model = get_model("htdemucs")
+    model = get_model(model_name)
     model.eval()
 
     progress(0.10, desc="変換中...")
     wav, sr = load_audio(audio_path)
     wav = convert_audio(wav, sr, model.samplerate, model.audio_channels).unsqueeze(0)
 
-    progress(0.15, desc="分離中（数分かかります）...")
+    progress(0.15, desc=f"分離中（{model_name}、数分かかります）...")
     with torch.no_grad():
         sources = apply_model(model, wav, progress=True)[0]
 
@@ -213,26 +221,36 @@ def separate(audio_path: str, progress=gr.Progress(track_tqdm=True)):
     progress(0.98, desc="解析中...")
     analysis = analyze_audio(audio_path)
 
-    return out["vocals"], out["drums"], out["bass"], out["other"], analysis
+    return (
+        out.get("vocals"), out.get("drums"), out.get("bass"), out.get("other"),
+        out.get("guitar"), out.get("piano"), analysis
+    )
 
 
 # ── JavaScript ────────────────────────────────────────────────────
-# 分離完了後: 自前の<audio>要素を4つ生成して window._audios に格納 + ビープ
+ALL_STEMS = ['vocals', 'drums', 'bass', 'other', 'guitar', 'piano']
+
+# 分離完了後: 自前の<audio>要素を生成して window._audios に格納 + ビープ
 SET_URLS_JS = f"""
 () => {{
     fetch('http://127.0.0.1:{STATIC_PORT}/track_urls.json?' + Date.now())
     .then(function(r){{ return r.json(); }})
     .then(function(d){{
+        var allStems = {json.dumps(ALL_STEMS)};
+        var activeStems = allStems.filter(function(s){{ return !!d[s]; }});
+        var is6s = activeStems.length > 4;
+
         // 既存の自前audioを破棄
         (window._audios || []).forEach(function(a){{ a.pause(); a.src=''; }});
-        // 4トラック分の<audio>要素を生成
-        window._audios = ['vocals','drums','bass','other'].map(function(name){{
+        window._audios = activeStems.map(function(name){{
             var a = document.createElement('audio');
             a.src = d[name];
             a.preload = 'auto';
             document.body.appendChild(a);
             return a;
         }});
+        window._stemNames = activeStems;
+
         // 終了時にシークバーをリセット
         window._audios[0].addEventListener('ended', function(){{
             window._audiosPlaying = false;
@@ -240,8 +258,21 @@ SET_URLS_JS = f"""
             if (seekEl) seekEl.value = 0;
         }});
         window._audiosPlaying = false;
+
+        // Guitar / Piano 行の表示切替
+        [4, 5].forEach(function(i){{
+            var wfRow  = document.getElementById('wf-row-' + i);
+            var ctrlEl = document.getElementById('track-ctrl-' + i);
+            var show = is6s && !!d[allStems[i]];
+            if (wfRow)  wfRow.style.display  = show ? 'flex' : 'none';
+            if (ctrlEl) ctrlEl.style.display = show ? 'flex' : 'none';
+        }});
+
         // 波形を描画
-        if (window._drawWaveforms) window._drawWaveforms([d.vocals, d.drums, d.bass, d.other]);
+        if (window._drawWaveforms) {{
+            var urls = activeStems.map(function(s){{ return d[s]; }});
+            window._drawWaveforms(urls);
+        }}
     }});
     // ビープ音
     var ctx = new AudioContext();
@@ -301,9 +332,13 @@ CTRL_HEAD = """<script>
         return Math.floor(s/60) + ':' + ('0'+Math.floor(s%60)).slice(-2);
     }
 
-    // ミュート・音量状態
-    window._muted   = [false, false, false, false];
-    window._volumes = [1, 1, 1, 1];
+    // ミュート・音量状態（最大6トラック）
+    window._muted   = [false,false,false,false,false,false];
+    window._volumes = [1,1,1,1,1,1];
+
+    function _trackCount() {
+        return (window._audios || []).length;
+    }
 
     function _applyVolume(i) {
         var as = window._audios;
@@ -331,9 +366,11 @@ CTRL_HEAD = """<script>
 
     // ソロボタン
     window._toggleSolo = function(i) {
-        var othersAllMuted = [0,1,2,3].filter(function(j){return j!==i;})
-                                      .every(function(j){return window._muted[j];});
-        [0,1,2,3].forEach(function(j) {
+        var n = _trackCount();
+        var indices = Array.from({length:n}, function(_,j){return j;});
+        var othersAllMuted = indices.filter(function(j){return j!==i;})
+                                   .every(function(j){return window._muted[j];});
+        indices.forEach(function(j) {
             window._muted[j] = (j !== i) ? !othersAllMuted : false;
             _applyVolume(j);
             var mb = document.getElementById('mute_' + j);
@@ -343,9 +380,11 @@ CTRL_HEAD = """<script>
     };
 
     function _updateSoloBtns() {
-        [0,1,2,3].forEach(function(i) {
+        var n = _trackCount();
+        var indices = Array.from({length:n}, function(_,j){return j;});
+        indices.forEach(function(i) {
             var isSolo = !window._muted[i] &&
-                [0,1,2,3].filter(function(j){return j!==i;}).every(function(j){return window._muted[j];});
+                indices.filter(function(j){return j!==i;}).every(function(j){return window._muted[j];});
             var sb = document.getElementById('solo_' + i);
             if (sb) sb.style.background = isSolo ? '#f39c12' : '#555';
         });
@@ -377,7 +416,7 @@ CTRL_HEAD = """<script>
     }, 50);
 
     // ── 波形描画 ──────────────────────────────────────────
-    var WF_COLORS = ['#4CAF50','#2196F3','#FF9800','#9C27B0'];
+    var WF_COLORS = ['#4CAF50','#2196F3','#FF9800','#9C27B0','#F44336','#00BCD4'];
     var _wfImages = [null, null, null, null]; // 静的波形のImageData
 
     function _drawWf(canvas, audioBuffer, color) {
@@ -498,6 +537,12 @@ with gr.Blocks(title="Stem Separator") as demo:
         refresh_btn  = gr.Button("↺ 更新", scale=1)
         open_dir_btn = gr.Button("📂 フォルダを開く", scale=1)
 
+    model_radio = gr.Radio(
+        choices=["4ステム (htdemucs)", "6ステム (htdemucs_6s)"],
+        value="4ステム (htdemucs)",
+        label="モデル選択",
+        interactive=True
+    )
     audio_in = gr.Audio(label="音源をドロップ", type="filepath")
     btn = gr.Button("分離する", variant="primary")
 
@@ -507,25 +552,36 @@ with gr.Blocks(title="Stem Separator") as demo:
     with gr.Row():
         out_b = gr.Audio(label="Bass")
         out_o = gr.Audio(label="Other")
+    with gr.Row():
+        out_g = gr.Audio(label="Guitar", visible=False)
+        out_p = gr.Audio(label="Piano",  visible=False)
 
     # 波形表示（分離後に表示）
     gr.HTML("""
 <div id="wf-container" style="display:none;margin:8px 0;">
-  <div style="display:flex;align-items:center;gap:6px;margin:3px 0;">
+  <div id="wf-row-0" style="display:flex;align-items:center;gap:6px;margin:3px 0;">
     <span style="font-size:11px;color:#4CAF50;width:36px;flex-shrink:0;">VOC</span>
     <canvas id="wf_0" style="flex:1;height:55px;border-radius:4px;cursor:pointer;display:block;"></canvas>
   </div>
-  <div style="display:flex;align-items:center;gap:6px;margin:3px 0;">
+  <div id="wf-row-1" style="display:flex;align-items:center;gap:6px;margin:3px 0;">
     <span style="font-size:11px;color:#2196F3;width:36px;flex-shrink:0;">DRM</span>
     <canvas id="wf_1" style="flex:1;height:55px;border-radius:4px;cursor:pointer;display:block;"></canvas>
   </div>
-  <div style="display:flex;align-items:center;gap:6px;margin:3px 0;">
+  <div id="wf-row-2" style="display:flex;align-items:center;gap:6px;margin:3px 0;">
     <span style="font-size:11px;color:#FF9800;width:36px;flex-shrink:0;">BSS</span>
     <canvas id="wf_2" style="flex:1;height:55px;border-radius:4px;cursor:pointer;display:block;"></canvas>
   </div>
-  <div style="display:flex;align-items:center;gap:6px;margin:3px 0;">
+  <div id="wf-row-3" style="display:flex;align-items:center;gap:6px;margin:3px 0;">
     <span style="font-size:11px;color:#9C27B0;width:36px;flex-shrink:0;">OTH</span>
     <canvas id="wf_3" style="flex:1;height:55px;border-radius:4px;cursor:pointer;display:block;"></canvas>
+  </div>
+  <div id="wf-row-4" style="display:none;align-items:center;gap:6px;margin:3px 0;">
+    <span style="font-size:11px;color:#F44336;width:36px;flex-shrink:0;">GTR</span>
+    <canvas id="wf_4" style="flex:1;height:55px;border-radius:4px;cursor:pointer;display:block;"></canvas>
+  </div>
+  <div id="wf-row-5" style="display:none;align-items:center;gap:6px;margin:3px 0;">
+    <span style="font-size:11px;color:#00BCD4;width:36px;flex-shrink:0;">PNO</span>
+    <canvas id="wf_5" style="flex:1;height:55px;border-radius:4px;cursor:pointer;display:block;"></canvas>
   </div>
 </div>
 """)
@@ -549,8 +605,8 @@ with gr.Blocks(title="Stem Separator") as demo:
     border-radius: 50%; background: #e67e22; cursor: pointer;
 }
 </style>
-<div style="display:flex;gap:8px;margin:6px 0;">
-  <div class="track-ctrl">
+<div style="display:flex;gap:8px;margin:6px 0;flex-wrap:wrap;">
+  <div class="track-ctrl" id="track-ctrl-0">
     <span>Vocals</span>
     <div class="ms">
       <button id="mute_0" onclick="window._toggleMute&&window._toggleMute(0)">M</button>
@@ -559,7 +615,7 @@ with gr.Blocks(title="Stem Separator") as demo:
     <input type="range" id="vol_0" min="0" max="100" value="100"
            oninput="window._setVolume&&window._setVolume(0,this.value)">
   </div>
-  <div class="track-ctrl">
+  <div class="track-ctrl" id="track-ctrl-1">
     <span>Drums</span>
     <div class="ms">
       <button id="mute_1" onclick="window._toggleMute&&window._toggleMute(1)">M</button>
@@ -568,7 +624,7 @@ with gr.Blocks(title="Stem Separator") as demo:
     <input type="range" id="vol_1" min="0" max="100" value="100"
            oninput="window._setVolume&&window._setVolume(1,this.value)">
   </div>
-  <div class="track-ctrl">
+  <div class="track-ctrl" id="track-ctrl-2">
     <span>Bass</span>
     <div class="ms">
       <button id="mute_2" onclick="window._toggleMute&&window._toggleMute(2)">M</button>
@@ -577,7 +633,7 @@ with gr.Blocks(title="Stem Separator") as demo:
     <input type="range" id="vol_2" min="0" max="100" value="100"
            oninput="window._setVolume&&window._setVolume(2,this.value)">
   </div>
-  <div class="track-ctrl">
+  <div class="track-ctrl" id="track-ctrl-3">
     <span>Other</span>
     <div class="ms">
       <button id="mute_3" onclick="window._toggleMute&&window._toggleMute(3)">M</button>
@@ -585,6 +641,24 @@ with gr.Blocks(title="Stem Separator") as demo:
     </div>
     <input type="range" id="vol_3" min="0" max="100" value="100"
            oninput="window._setVolume&&window._setVolume(3,this.value)">
+  </div>
+  <div class="track-ctrl" id="track-ctrl-4" style="display:none;">
+    <span>Guitar</span>
+    <div class="ms">
+      <button id="mute_4" onclick="window._toggleMute&&window._toggleMute(4)">M</button>
+      <button id="solo_4" onclick="window._toggleSolo&&window._toggleSolo(4)">S</button>
+    </div>
+    <input type="range" id="vol_4" min="0" max="100" value="100"
+           oninput="window._setVolume&&window._setVolume(4,this.value)">
+  </div>
+  <div class="track-ctrl" id="track-ctrl-5" style="display:none;">
+    <span>Piano</span>
+    <div class="ms">
+      <button id="mute_5" onclick="window._toggleMute&&window._toggleMute(5)">M</button>
+      <button id="solo_5" onclick="window._toggleSolo&&window._toggleSolo(5)">S</button>
+    </div>
+    <input type="range" id="vol_5" min="0" max="100" value="100"
+           oninput="window._setVolume&&window._setVolume(5,this.value)">
   </div>
 </div>
 """)
@@ -625,15 +699,21 @@ with gr.Blocks(title="Stem Separator") as demo:
 
     # 分離完了後: トラック出力 → SET_URLS_JS → 履歴更新
     btn.click(
-        fn=separate, inputs=audio_in,
-        outputs=[out_v, out_d, out_b, out_o, analysis_out]
+        fn=separate, inputs=[audio_in, model_radio],
+        outputs=[out_v, out_d, out_b, out_o, out_g, out_p, analysis_out]
+    ).then(
+        fn=lambda g, p: (gr.Audio(visible=g is not None), gr.Audio(visible=p is not None)),
+        inputs=[out_g, out_p], outputs=[out_g, out_p]
     ).then(fn=None, inputs=None, js=SET_URLS_JS
     ).then(fn=refresh_history, outputs=history_dd)
 
     # 履歴から選択してロード
     history_dd.change(
         fn=load_history, inputs=history_dd,
-        outputs=[out_v, out_d, out_b, out_o, analysis_out]
+        outputs=[out_v, out_d, out_b, out_o, out_g, out_p, analysis_out]
+    ).then(
+        fn=lambda g, p: (gr.Audio(visible=g is not None), gr.Audio(visible=p is not None)),
+        inputs=[out_g, out_p], outputs=[out_g, out_p]
     ).then(fn=None, inputs=None, js=SET_URLS_JS)
 
     # 手動更新ボタン
