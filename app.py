@@ -96,6 +96,37 @@ def load_audio(path: str):
         tmp.unlink(missing_ok=True)
 
 
+# ── BPM / キー解析 ───────────────────────────────────────────────
+def analyze_audio(path: str) -> str:
+    try:
+        import librosa
+        import numpy as np
+        y, sr = librosa.load(path, mono=True, duration=60)
+
+        # BPM
+        tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
+        bpm = round(float(np.atleast_1d(tempo)[0]), 1)
+
+        # キー推定（Krumhansl-Schmuckler プロファイル）
+        chroma = librosa.feature.chroma_cqt(y=y, sr=sr).mean(axis=1)
+        major = [6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88]
+        minor = [6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17]
+        notes = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B']
+        best_score, best_key, best_mode = -999, 0, 'Major'
+        for i in range(12):
+            rot = np.roll(chroma, -i)
+            for prof, mode in [(major,'Major'),(minor,'minor')]:
+                score = float(np.corrcoef(rot, prof)[0, 1])
+                if score > best_score:
+                    best_score, best_key, best_mode = score, i, mode
+        result = f"BPM: **{bpm}** / Key: **{notes[best_key]} {best_mode}**"
+        print(f"[analyze] {result}")
+        return result
+    except Exception as e:
+        print(f"[analyze] error: {e}")
+        return f"解析エラー: {e}"
+
+
 # ── 変換履歴 ─────────────────────────────────────────────────────
 STEMS = ["vocals", "drums", "bass", "other"]
 
@@ -128,7 +159,7 @@ def refresh_history():
 # ── 分離処理 ─────────────────────────────────────────────────────
 def separate(audio_path: str, progress=gr.Progress(track_tqdm=True)):
     if audio_path is None:
-        return None, None, None, None
+        return None, None, None, None, ""
 
     from demucs.pretrained import get_model
     from demucs.apply import apply_model
@@ -166,7 +197,10 @@ def separate(audio_path: str, progress=gr.Progress(track_tqdm=True)):
     with open(URLS_FILE, "w") as f:
         json.dump({k: url(v) for k, v in out.items()}, f)
 
-    return out["vocals"], out["drums"], out["bass"], out["other"]
+    progress(0.98, desc="解析中...")
+    analysis = analyze_audio(audio_path)
+
+    return out["vocals"], out["drums"], out["bass"], out["other"], analysis
 
 
 # ── JavaScript ────────────────────────────────────────────────────
@@ -428,7 +462,7 @@ CTRL_HEAD = """<script>
 </script>"""
 
 # ── Gradio UI ─────────────────────────────────────────────────────
-with gr.Blocks(title="Stem Separator", head=CTRL_HEAD) as demo:
+with gr.Blocks(title="Stem Separator") as demo:
     gr.Markdown("# Stem Separator\n音源を **Vocals / Drums / Bass / Other** に分離します。")
 
     with gr.Row():
@@ -471,6 +505,8 @@ with gr.Blocks(title="Stem Separator", head=CTRL_HEAD) as demo:
   </div>
 </div>
 """)
+
+    analysis_out = gr.Markdown("")
 
     # ミュート・ソロ・音量
     gr.HTML("""
@@ -561,7 +597,7 @@ with gr.Blocks(title="Stem Separator", head=CTRL_HEAD) as demo:
     # 分離完了後: トラック出力 → SET_URLS_JS → 履歴更新
     btn.click(
         fn=separate, inputs=audio_in,
-        outputs=[out_v, out_d, out_b, out_o]
+        outputs=[out_v, out_d, out_b, out_o, analysis_out]
     ).then(fn=None, inputs=None, js=SET_URLS_JS
     ).then(fn=refresh_history, outputs=history_dd)
 
@@ -580,4 +616,4 @@ with gr.Blocks(title="Stem Separator", head=CTRL_HEAD) as demo:
     speed_slider.change(fn=None, inputs=None, js="() => {}")
 
 if __name__ == "__main__":
-    demo.launch(allowed_paths=[str(BASE_DIR)])
+    demo.launch(allowed_paths=[str(BASE_DIR)], head=CTRL_HEAD)
