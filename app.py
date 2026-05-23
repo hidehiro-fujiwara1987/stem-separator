@@ -80,6 +80,30 @@ threading.Thread(
 ).start()
 
 
+YTDLP = "/Users/fujiwaraeidai/Library/Python/3.10/bin/yt-dlp"
+
+# ── YouTube ダウンロード ──────────────────────────────────────────
+def download_youtube(url: str) -> str:
+    """YouTube URL から音声を wav でダウンロードしてパスを返す"""
+    url = url.strip()
+    if not url:
+        raise gr.Error("URLを入力してください")
+    tmp_dir = Path(tempfile.mkdtemp())
+    out_tmpl = str(tmp_dir / "%(title)s.%(ext)s")
+    r = subprocess.run(
+        [YTDLP, "-x", "--audio-format", "wav",
+         "--audio-quality", "0",
+         "-o", out_tmpl, url],
+        capture_output=True, text=True
+    )
+    if r.returncode != 0:
+        raise gr.Error(f"ダウンロード失敗\n{r.stderr[-400:]}")
+    wavs = list(tmp_dir.glob("*.wav"))
+    if not wavs:
+        raise gr.Error("ダウンロードしたファイルが見つかりません")
+    return str(wavs[0])
+
+
 # ── 音声変換 ─────────────────────────────────────────────────────
 def load_audio(path: str):
     tmp = Path(tempfile.mktemp(suffix=".wav"))
@@ -543,7 +567,16 @@ with gr.Blocks(title="Stem Separator") as demo:
         label="モデル選択",
         interactive=True
     )
-    audio_in = gr.Audio(label="音源をドロップ", type="filepath")
+
+    with gr.Row():
+        yt_url = gr.Textbox(
+            label="YouTube URL",
+            placeholder="https://www.youtube.com/watch?v=...",
+            scale=4
+        )
+        yt_btn = gr.Button("⬇ ダウンロード", scale=1)
+
+    audio_in = gr.Audio(label="音源をドロップ（またはYouTubeからダウンロード）", type="filepath")
     btn = gr.Button("分離する", variant="primary")
 
     with gr.Row():
@@ -715,6 +748,9 @@ with gr.Blocks(title="Stem Separator") as demo:
         fn=lambda g, p: (gr.Audio(visible=g is not None), gr.Audio(visible=p is not None)),
         inputs=[out_g, out_p], outputs=[out_g, out_p]
     ).then(fn=None, inputs=None, js=SET_URLS_JS)
+
+    # YouTube ダウンロード → audio_in にセット
+    yt_btn.click(fn=download_youtube, inputs=yt_url, outputs=audio_in)
 
     # 手動更新ボタン
     refresh_btn.click(fn=refresh_history, outputs=history_dd)
