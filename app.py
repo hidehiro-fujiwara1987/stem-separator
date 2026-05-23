@@ -119,12 +119,16 @@ def analyze_audio(path: str) -> str:
                 score = float(np.corrcoef(rot, prof)[0, 1])
                 if score > best_score:
                     best_score, best_key, best_mode = score, i, mode
-        result = f"BPM: **{bpm}** / Key: **{notes[best_key]} {best_mode}**"
-        print(f"[analyze] {result}")
-        return result
+        key_str = f"{notes[best_key]} {best_mode}"
+        print(f"[analyze] BPM: {bpm} / Key: {key_str}")
+        return (f'<p style="margin:4px 0;font-size:14px;display:flex;align-items:center;gap:6px;">'
+                f'BPM: <input id="bpm_val" type="number" data-orig="{bpm}" value="{bpm}" min="20" max="300" step="0.1"'
+                f' style="width:70px;font-weight:bold;font-size:14px;padding:2px 4px;border-radius:4px;border:1px solid #888;background:#2a2a3e;color:#eee;"'
+                f' onchange="window._bpmInput&&window._bpmInput(this.value)">'
+                f'&nbsp;/ Key: <strong>{key_str}</strong></p>')
     except Exception as e:
         print(f"[analyze] error: {e}")
-        return f"解析エラー: {e}"
+        return f'<p style="color:#e74c3c;">解析エラー: {e}</p>'
 
 
 # ── 変換履歴 ─────────────────────────────────────────────────────
@@ -142,7 +146,7 @@ def get_history():
 
 def load_history(name):
     if not name:
-        return None, None, None, None
+        return None, None, None, None, ""
     folder = OUTPUT_DIR / "htdemucs" / name
     def url(p):
         rel = Path(p).relative_to(BASE_DIR).as_posix()
@@ -150,10 +154,19 @@ def load_history(name):
     out = {s: str(folder / f"{s}.wav") for s in STEMS}
     with open(URLS_FILE, "w") as f:
         json.dump({k: url(v) for k, v in out.items()}, f)
-    return out["vocals"], out["drums"], out["bass"], out["other"]
+    analysis = analyze_audio(out["vocals"])
+    return out["vocals"], out["drums"], out["bass"], out["other"], analysis
 
 def refresh_history():
     return gr.Dropdown(choices=get_history())
+
+def open_folder(name):
+    if name:
+        target = OUTPUT_DIR / "htdemucs" / name
+    else:
+        target = OUTPUT_DIR
+    target.mkdir(parents=True, exist_ok=True)
+    subprocess.Popen(["open", str(target)])
 
 
 # ── 分離処理 ─────────────────────────────────────────────────────
@@ -443,21 +456,31 @@ CTRL_HEAD = """<script>
         });
     };
 
-    // 再生速度スライダー
-    function attachSpeed() {
-        var el = document.querySelector('#speed_ctrl input[type="range"]');
-        if (!el) { setTimeout(attachSpeed, 400); return; }
-        if (el._attached) return;
-        el._attached = true;
-        function apply() {
-            var spd = parseFloat(el.value);
-            (window._audios || []).forEach(function(a) { a.playbackRate = spd; });
+    // 再生速度制御（自前HTML要素を使用）
+    window._speedApply = function(val) {
+        var spd = Math.max(0.5, Math.min(2.0, parseFloat(val)));
+        (window._audios || []).forEach(function(a) { a.playbackRate = spd; });
+        var rng = document.getElementById('speed_range');
+        var num = document.getElementById('speed_num');
+        if (rng) rng.value = spd;
+        if (num) num.value = spd.toFixed(1);
+        // BPM入力欄を速度に合わせて更新
+        var bpmEl = document.getElementById('bpm_val');
+        if (bpmEl) {
+            var orig = parseFloat(bpmEl.getAttribute('data-orig'));
+            if (orig) bpmEl.value = (orig * spd).toFixed(1);
         }
-        el.addEventListener('input',  apply);
-        el.addEventListener('change', apply);
-    }
-    attachSpeed();
-    new MutationObserver(attachSpeed).observe(document.body, { childList: true, subtree: true });
+    };
+
+    // BPM入力 → 速度を逆算してスライダーと_audiosに反映
+    window._bpmInput = function(newBpm) {
+        var bpmEl = document.getElementById('bpm_val');
+        if (!bpmEl) return;
+        var orig = parseFloat(bpmEl.getAttribute('data-orig'));
+        if (!orig) return;
+        var spd = Math.max(0.5, Math.min(2.0, parseFloat(newBpm) / orig));
+        window._speedApply(spd);
+    };
 })();
 </script>"""
 
@@ -472,7 +495,8 @@ with gr.Blocks(title="Stem Separator") as demo:
             interactive=True,
             scale=3
         )
-        refresh_btn = gr.Button("↺ 更新", scale=1)
+        refresh_btn  = gr.Button("↺ 更新", scale=1)
+        open_dir_btn = gr.Button("📂 フォルダを開く", scale=1)
 
     audio_in = gr.Audio(label="音源をドロップ", type="filepath")
     btn = gr.Button("分離する", variant="primary")
@@ -506,7 +530,7 @@ with gr.Blocks(title="Stem Separator") as demo:
 </div>
 """)
 
-    analysis_out = gr.Markdown("")
+    analysis_out = gr.HTML("")
 
     # ミュート・ソロ・音量
     gr.HTML("""
@@ -583,16 +607,21 @@ with gr.Blocks(title="Stem Separator") as demo:
         play_btn = gr.Button("▶ 全トラック再生 / 一時停止", variant="primary")
         stop_btn = gr.Button("■ 停止（先頭へ）")
 
-    with gr.Row():
-        with gr.Column(scale=1):
-            speed_slider = gr.Slider(
-                minimum=0.5, maximum=2.0, step=0.1, value=1.0,
-                label="再生速度",
-                elem_id="speed_ctrl",
-                interactive=True
-            )
-        with gr.Column(scale=2):
-            gr.Markdown("")
+    gr.HTML("""
+<div style="padding:6px 0 2px;">
+  <div style="font-size:13px;color:#eee;margin-bottom:4px;">再生速度</div>
+  <div style="display:flex;align-items:center;gap:8px;">
+    <input type="range" id="speed_range" min="0.5" max="2.0" step="0.1" value="1.0"
+           style="flex:1;accent-color:#e67e22;cursor:pointer;height:6px;"
+           oninput="window._speedApply(this.value)">
+    <input type="number" id="speed_num" min="0.5" max="2.0" step="0.1" value="1.0"
+           style="width:60px;padding:3px 5px;border-radius:4px;border:1px solid #888;background:#2a2a3e;color:#eee;font-size:13px;"
+           onchange="window._speedApply(this.value)">
+    <button onclick="window._speedApply(1.0)"
+            style="background:#555;color:#fff;border:none;border-radius:4px;padding:4px 10px;cursor:pointer;font-size:13px;">↺</button>
+  </div>
+</div>
+""")
 
     # 分離完了後: トラック出力 → SET_URLS_JS → 履歴更新
     btn.click(
@@ -604,16 +633,15 @@ with gr.Blocks(title="Stem Separator") as demo:
     # 履歴から選択してロード
     history_dd.change(
         fn=load_history, inputs=history_dd,
-        outputs=[out_v, out_d, out_b, out_o]
+        outputs=[out_v, out_d, out_b, out_o, analysis_out]
     ).then(fn=None, inputs=None, js=SET_URLS_JS)
 
     # 手動更新ボタン
     refresh_btn.click(fn=refresh_history, outputs=history_dd)
+    open_dir_btn.click(fn=open_folder, inputs=history_dd)
 
     play_btn.click(fn=None, inputs=None, js=PLAY_JS)
     stop_btn.click(fn=None, inputs=None, js=STOP_JS)
-
-    speed_slider.change(fn=None, inputs=None, js="() => {}")
 
 if __name__ == "__main__":
     demo.launch(allowed_paths=[str(BASE_DIR)], head=CTRL_HEAD)
