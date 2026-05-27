@@ -771,4 +771,4 @@ with gr.Blocks(title="Stem Separator") as demo:
     stop_btn.click(fn=None, inputs=None, js=STOP_JS)
 
 if __name__ == "__main__":
-    demo.launch(allowed_paths=[str(BASE_DIR)], head=CTRL_HEAD)
+    demo.launch(allowed_paths=[str(BASE_DIR)], head=CTRL_HEAD, share=True)
