@@ -84,24 +84,25 @@ YTDLP = "/Users/fujiwaraeidai/Library/Python/3.10/bin/yt-dlp"
 
 # ── YouTube ダウンロード ──────────────────────────────────────────
 def download_youtube(url: str) -> str:
-    """YouTube URL から音声を wav でダウンロードしてパスを返す"""
+    """YouTube URL から音声をダウンロードしてパスを返す"""
     url = url.strip()
     if not url:
         raise gr.Error("URLを入力してください")
     tmp_dir = Path(tempfile.mkdtemp())
     out_tmpl = str(tmp_dir / "%(title)s.%(ext)s")
+    # wav変換はせず最良音質のまま落とす（load_audioがffmpegで変換）
     r = subprocess.run(
-        [YTDLP, "-x", "--audio-format", "wav",
-         "--audio-quality", "0",
+        [YTDLP, "-x", "--no-playlist",
          "-o", out_tmpl, url],
-        capture_output=True, text=True
+        capture_output=True, text=True,
+        timeout=300
     )
     if r.returncode != 0:
         raise gr.Error(f"ダウンロード失敗\n{r.stderr[-400:]}")
-    wavs = list(tmp_dir.glob("*.wav"))
-    if not wavs:
+    files = [f for f in tmp_dir.iterdir() if f.is_file()]
+    if not files:
         raise gr.Error("ダウンロードしたファイルが見つかりません")
-    return str(wavs[0])
+    return str(files[0])
 
 
 # ── 音声変換 ─────────────────────────────────────────────────────
